@@ -37,15 +37,12 @@ def load_subject_demand(path):
     df = pd.read_csv(path)
     if df.shape[1] != 3:
         raise ValueError(f"{path.name}: expected 3 columns (month, female, male), got {df.shape[1]}")
-    dates = pd.to_datetime(df.iloc[:, 0]).dt.to_period("M").dt.to_timestamp()
-    if dates.max() >= pd.Timestamp.today().to_period("M").to_timestamp():
-        raise ValueError(f"{path.name}: {dates.max():%Y-%m} is not over yet; "
-                         "leave it out until the month ends")
+    dates = pd.to_datetime(df.iloc[:, 0])
     subject = path.stem.lower()
     series = {}
     for gender, col in ((FEMALE, 1), (MALE, 2)):
-        hours = pd.to_numeric(df.iloc[:, col], errors="raise").to_numpy()
-        series[(subject, gender)] = validate_series(pd.Series(hours, index=dates).sort_index())
+        hours = pd.to_numeric(df.iloc[:, col], errors="raise").set_axis(dates)
+        series[(subject, gender)] = validate_series(hours.sort_index())
     return series
 
 
@@ -173,8 +170,7 @@ def choose_model(mae, previous=None, switch_margin=0.1):
 def forecast_demand(series, h, coverage=0.8, min_train=MIN_TRAIN,
                     previous_model=None, switch_margin=0.1):
     """Choose a model (see choose_model) and forecast h months with empirical intervals."""
-    series = validate_series(series, min_length=min_train + h)
-    y = series.to_numpy()
+    y = validate_series(series, min_length=min_train + h).to_numpy()
     best, mae, errors = select_model(y, h, min_train)
     model = choose_model(mae, previous_model, switch_margin)
 

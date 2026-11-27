@@ -1,53 +1,96 @@
-from dataclasses import dataclass, field
+import math
 
-from .tutor import clean_tutor_row, split_hours
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import maximum_flow
 
-#capacity should be a snapshot of the current capacity info. We want to update capacity (by recalculating it from the pool of tutors), get it (to see how many hours we have), what else?
+from .tutor import clean_tutor_row
+
+# Capacity as a flow network: source -> tutor row (its hours) -> subjects it teaches
+# for its gender -> sink (that subject x gender's hours). Max flow shares each tutor's
+# hours out in the best way, so nothing is double-counted or split in advance.
+# Tutor rows are anonymous: a row is a graph node only for the duration of the call.
 
 
-@dataclass
-class Capacity:
-    capacity: dict = field(default_factory=dict)  # {subject: {gender: weekly hours}}
+def covered_demand(tutors, demand):
+    """Most of each subject x gender's demand the tutors can cover between them.
 
-    def update_capacity(self, tutors, demand):
-        """Rebuild capacity from (hours, subjects, gender) rows.
+    tutors: (hours available, subjects, gender) rows. demand: {subject: {gender: weekly hours}},
+    e.g. the forecast for next month; rounded up to whole hours.
+    Returns {subject: {gender: hours covered}} with the same keys as demand.
+    Shortfall is demand - covered. Where shared tutors could cover either of two
+    subjects, which one ends up short is not unique.
+    """
+    rows = [clean_tutor_row(*row) for row in tutors]
+    demand = _whole_hours(demand)
+    targets = _keys(demand)
+    graph, sink = _build_graph(rows, targets, demand)
+    flow = maximum_flow(graph, 0, sink).flow.toarray()
+    first = len(rows) + 1
+    covered = {s: {} for s in demand}
+    for j, (s, g) in enumerate(targets):
+        covered[s][g] = int(flow[first + j, sink])
+    return covered
 
-        Single-subject tutors count in full. Multi-subject tutors' hours are split in
-        proportion to the demand still unmet after single-subject tutors are counted.
-        demand: {subject: {gender: weekly hours}}, e.g. the forecast for next month.
-        """
-        rows = [clean_tutor_row(*row) for row in tutors]
-        demand = {s.lower(): d for s, d in demand.items()}
-        self.capacity = {}
 
-        for hours, subjects, gender in rows:
-            if len(subjects) == 1:
-                self.add_hours(subjects[0], gender, hours)
+def update_hours(tutors, entries):
+    """Apply changes in available weekly hours; return rows merged by subject combination.
 
-        # work out every split before adding any, so each uses the single-subject totals
-        splits = [(split_hours(hours, self._unmet_demand(subjects, gender, demand)), gender)
-                  for hours, subjects, gender in rows if len(subjects) > 1]
-        for split, gender in splits:
-            for subject, hours in split.items():
-                self.add_hours(subject, gender, hours)
+    entries: (hours, subjects, gender). Positive adds hours (new tutor, client ends),
+    negative takes them off (confirmed client, tutor cuts hours). Hours are rounded
+    down so capacity is never overstated. Rows with the same subjects and gender are
+    merged; rows left with 0 hours are dropped. A combination can't go below 0.
+    """
+    pool = {}
+    for hours, subjects, gender in (clean_tutor_row(*row) for row in tutors):
+        key = (tuple(sorted(subjects)), gender)
+        pool[key] = pool.get(key, 0) + hours
+    for hours, subjects, gender in entries:
+        _, subjects, gender = clean_tutor_row(0, subjects, gender)
+        key = (tuple(sorted(subjects)), gender)
+        before, change = pool.get(key, 0), math.floor(hours)
+        if before + change < 0:
+            raise ValueError(f"only {before} hours left for {list(key[0])} tutors "
+                             f"with gender {gender}, cannot take {-change}")
+        pool[key] = before + change
+    return [(h, list(s), g) for (s, g), h in pool.items() if h > 0]
 
-    def _unmet_demand(self, subjects, gender, demand):
-        return {s: max(demand.get(s, {}).get(gender, 0) - self.get_subject_capacity(s, gender), 0)
-                for s in subjects}
 
-    def add_hours(self, subject, gender, hours):
-        """Add hours to a subject, e.g. for a new recruit."""
-        if gender not in (0, 1):
-            raise ValueError(f"gender must be 0 or 1, got {gender!r}")
-        by_gender = self.capacity.setdefault(subject.lower(), {0: 0, 1: 0})
-        by_gender[gender] += hours
+def available_hours(tutors, subject, gender=None):
+    """Weekly hours available for one subject, counting every tutor who teaches it.
 
-    def use_hours(self, subject, gender, hours):
-        """Take hours from a subject, e.g. when a new client starts."""
-        available = self.get_subject_capacity(subject, gender)
-        if hours > available:
-            raise ValueError(f"cannot use {hours} {subject} hours, only {available} available")
-        self.add_hours(subject, gender, -hours)
+    Shared tutors count in full for each of their subjects, so totals for different
+    subjects can't be added together; use covered_demand to check several at once.
+    gender: 0 or 1, or None for both.
+    """
+    subject = subject.strip().lower()
+    return sum(h for h, s, g in (clean_tutor_row(*row) for row in tutors)
+               if subject in s and gender in (None, g))
 
-    def get_subject_capacity(self, subject, gender):
-        return self.capacity.get(subject.lower(), {}).get(gender, 0)
+
+def _whole_hours(by_subject):
+    return {s.lower(): {g: math.ceil(h) for g, h in by_gender.items()}
+            for s, by_gender in by_subject.items()}
+
+
+def _keys(by_subject):
+    return [(s, g) for s, by_gender in by_subject.items() for g in by_gender]
+
+
+def _build_graph(rows, targets, sink_hours):
+    """Nodes: 0 source, 1..n tutor rows, then one per (subject, gender) target, then sink."""
+    first = len(rows) + 1
+    node = {key: first + j for j, key in enumerate(targets)}
+    sink = first + len(targets)
+    edges = {}
+    for i, (hours, subjects, gender) in enumerate(rows, start=1):
+        edges[0, i] = hours
+        for s in subjects:
+            if (s, gender) in node:  # subjects nobody needs are left out
+                edges[i, node[s, gender]] = hours
+    for (s, g), j in node.items():
+        edges[j, sink] = sink_hours[s][g]
+    src, dst = zip(*edges) if edges else ((), ())
+    graph = csr_matrix((np.array(list(edges.values()), dtype=np.int32), (src, dst)),
+                       shape=(sink + 1, sink + 1))
+    return graph, sink

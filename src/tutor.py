@@ -1,7 +1,5 @@
-import math
-
 # A tutor is just a row of (weekly hours available, subjects, gender) - no identity is kept.
-# These helpers check a row and split its hours between subjects.
+# clean_tutor_row checks a row; capacity.py turns rows into covered demand.
 
 
 def clean_tutor_row(hours, subjects, gender):
@@ -15,16 +13,3 @@ def clean_tutor_row(hours, subjects, gender):
         raise ValueError("tutor must teach at least one subject")
     return hours, subjects, gender
 
-
-def split_hours(hours, weights):
-    """Split whole hours between subjects in proportion to weights, rounding each share down.
-
-    weights: {subject: weight >= 0}. If every weight is 0, hours are split equally.
-    Rounding down means the parts can sum to less than hours.
-    """
-    total = sum(weights.values())
-    if total == 0:
-        weights = dict.fromkeys(weights, 1)
-        total = len(weights)
-    # small epsilon stops float error turning e.g. 2.9999999 into 2
-    return {s: math.floor(hours * w / total + 1e-9) for s, w in weights.items()}

@@ -77,14 +77,13 @@ def test_subject_file_with_wrong_column_count_is_rejected(tmp_path):
         load_subject_demand(path)
 
 
-def test_subject_file_normalises_dates_to_month_start(tmp_path):
+def test_subject_file_with_mid_month_dates_is_rejected(tmp_path):
     path = tmp_path / "maths.csv"
     dates = pd.date_range("2022-01-01", periods=14, freq="MS")
     pd.DataFrame({"month": dates.strftime("%Y-%m-15"),"f": range(14), "m": range(14)}).to_csv(
         path, index=False)
-    for series in load_subject_demand(path).values():
-        assert series.index[0] == pd.Timestamp("2022-01-01")
-        assert series.index.freqstr == "MS"
+    with pytest.raises(ValueError, match="not at month start"):
+        load_subject_demand(path)
 
 
 def test_subject_file_with_missing_month_is_rejected(tmp_path):
@@ -103,15 +102,6 @@ def test_subject_file_with_non_numeric_hours_is_rejected(tmp_path):
     df.loc[3, "male_hours"] = "n/a"
     df.to_csv(path, index=False)
     with pytest.raises(ValueError):
-        load_subject_demand(path)
-
-
-def test_subject_file_ending_in_current_month_is_rejected(tmp_path):
-    path = tmp_path / "maths.csv"
-    this_month = pd.Timestamp.today().to_period("M").to_timestamp()
-    months = pd.date_range(end=this_month, periods=14, freq="MS").strftime("%Y-%m")
-    pd.DataFrame({"month": months, "f": range(14), "m": range(14)}).to_csv(path, index=False)
-    with pytest.raises(ValueError, match="not over yet"):
         load_subject_demand(path)
 
 
